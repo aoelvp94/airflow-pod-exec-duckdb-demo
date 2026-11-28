@@ -46,6 +46,23 @@ def wait_until_parsed(dag_ids: list[str], timeout: int) -> None:
     sys.exit(f"DAGs not parsed in {timeout}s: {set(dag_ids) - found}")
 
 
+def wait_until_api_up(timeout: int) -> None:
+    """Tasks talk to the API server (Execution API): a task started before it listens fails at once."""
+    import urllib.request
+
+    url = os.environ.get("AIRFLOW_API_HEALTH_URL", "http://localhost:8080/api/v2/monitor/health")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=3) as r:
+                if r.status == 200:
+                    return
+        except OSError:
+            pass
+        time.sleep(2)
+    sys.exit(f"Airflow API server not up at {url} after {timeout}s")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("dags", nargs="+")
@@ -57,6 +74,7 @@ def main() -> int:
     proc = subprocess.Popen(["airflow", "standalone"], stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     failed = []
     try:
+        wait_until_api_up(timeout=300)
         wait_until_parsed(a.dags, timeout=300)
         for dag_id in a.dags:
             airflow("dags", "unpause", dag_id)
