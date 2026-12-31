@@ -18,6 +18,12 @@ Everything runs locally on [kind](https://kind.sigs.k8s.io/), which stands in fo
  identity: ServiceAccount `airflow-exec` (get pods, pods/exec in `duckdb` only)
 ```
 
+### Headline
+
+On CI (single-node kind, image cached): a new pod adds **~5.1 s** to every task — noop is 0.07 s via exec vs 5.1 s via KPO; `dbt build` is 3.1 s vs 7.1 s. Same demo on a laptop: Cosmos `KUBERNETES_EXEC` is **~2.2×** faster than a pod per node (25.3 s vs 56.9 s). At 200 models, one `dbt build` exec finishes in 6.2 s; exec-per-node takes 638.4 s.
+
+![A new pod adds 5.1 s to every task](docs/img/per_task.png)
+
 ## Quick start
 
 Needs Docker, kind, kubectl, uv and just.
@@ -25,24 +31,10 @@ Needs Docker, kind, kubectl, uv and just.
 ```bash
 just up        # kind cluster, image, pod, least-privilege kubeconfig, Airflow DB
 just run       # airflow dags test duckdb_dbt_exec
-just query "select * from customer_revenue order by revenue desc"
-just test      # AKS-flavoured operator, Azure mocked, kind real
-just bench 10  # exec vs pod-per-task latency + at-scale estimate
-just compare 3 # same dbt project: hand-made exec vs Cosmos KUBERNETES_EXEC vs Cosmos KUBERNETES
-just burst 50  # 50 pods created at once
-just cancel    # cut an exec mid-run: does dbt stop in the pod?
-just hang      # the exec connection hangs without closing
-just parallel  # concurrent dbt builds: shared target/ vs a workspace each
-just scale     # synthetic projects of 10/50/200 models, four ways each (CI: manual workflow "scale on kind")
-just down
 ```
 
-CI ([`.github/workflows/e2e.yml`](.github/workflows/e2e.yml)) runs all of the above on a fresh kind cluster. It
-takes ~45 min, so it runs only when started by hand (Actions tab, or `gh workflow run e2e.yml`); `bench_n` and
-`burst_pods` set the size. The benchmark tables appear in the run's job summary and `bench/results/` is uploaded as
-an artifact.
-
 Change a model, then `just reload` (rebuilds the image and restarts the pod; the PVC keeps the warehouse).
+More commands (bench, compare, scale, cancel, …) are [below](#more-commands).
 
 ## Why a "forever pod"?
 
@@ -231,61 +223,33 @@ Reading the estimate:
 - **Under KubernetesExecutor**, every Airflow task already runs in a worker pod, so exec saves the *second*
   pod (worker + KPO pod → worker only), not all pod overhead.
 
-### Cancelling an exec leaves dbt running in the pod
+### Edge cases
 
-**`just cancel`** ([`bench/cancel.py`](bench/cancel.py)) starts a slow `dbt show` through
-`KubernetesPodExecOperator` and cuts it after 10 s in two ways: `operator.on_kill()`, which Airflow calls on a
-timeout or when the task is marked failed, and a SIGKILL of the client process, which stands in for a dead worker or
-a dropped connection. Then it retries a `dbt run` straight away, and again after the first dbt exits.
+Measured behaviour that is easy to miss when first trying exec:
 
-| cut by | dbt kept running in the pod | immediate retry | retry once the first dbt exited |
-|---|---|---|---|
-| `operator.on_kill()` | yes | failed: `Could not set lock on file "/data/warehouse.duckdb": Conflicting lock is held in … (PID …)` | succeeded |
-| SIGKILL of the client | yes | failed, same error | succeeded |
+- [Cancelling an exec leaves dbt running in the pod](docs/cancellation.md) — `just cancel`
+- [A hung exec connection blocks the task until it times out](docs/hangs.md) — `just hang`
+- [Parallel runs need a workspace each](docs/parallel-runs.md) — `just parallel`
 
-`on_kill()` only closes the exec connection. The Kubernetes exec API can't send a signal to the remote process, so
-the command keeps running until it finishes. With DuckDB, the orphaned process keeps the write lock, so the
-retry fails. With a warehouse that has no lock, the retry would run alongside the first attempt. Cosmos'
-`KUBERNETES_EXEC` operators inherit this `on_kill`. Pod-per-task modes don't have the problem, because deleting the
-pod kills the process. Setting `retry_delay` longer than your longest run avoids the lock error, but it doesn't stop
-the orphan. The PR's docs already warn about this ("does not guarantee the remote dbt process stops").
+## More commands
 
-### A hung exec connection blocks the task until it times out
+```bash
+just query "select * from customer_revenue order by revenue desc"
+just test      # AKS-flavoured operator, Azure mocked, kind real
+just bench 10  # exec vs pod-per-task latency + at-scale estimate
+just compare 3 # same dbt project: hand-made exec vs Cosmos KUBERNETES_EXEC vs Cosmos KUBERNETES
+just burst 50  # 50 pods created at once
+just cancel    # cut an exec mid-run: does dbt stop in the pod?
+just hang      # the exec connection hangs without closing
+just parallel  # concurrent dbt builds: shared target/ vs a workspace each
+just scale     # synthetic projects of 10/50/200 models, four ways each (CI: manual workflow "scale on kind")
+just down
+```
 
-**`just hang`** ([`bench/hang.py`](bench/hang.py)) sends the exec through a local TCP proxy. Mid-run, the proxy
-stops moving bytes in both directions but keeps both sockets open, the way a silent network partition does.
-On CI:
-
-| dbt in the pod | `execute()` on its own | `on_kill()` while hung | retry once the network is back |
-|---|---|---|---|
-| finished 66 s after the freeze | still blocked after 150 s | returned in ~1 s | succeeded |
-
-dbt finishes but its exit code never reaches Airflow, so the task can't tell whether the run worked. The operator's
-read loop has no idle timeout and sends no pings, so the task waits for as long as the connection looks open (with
-Linux's TCP keepalive defaults, that's hours). Set `execution_timeout` on exec tasks. Airflow then calls `on_kill()`,
-which unblocks the task right away. The error the task fails with is a `TypeError` from the closed client rather
-than a clear message.
-
-### Parallel runs need a workspace each
-
-**`just parallel`** ([`bench/parallel.py`](bench/parallel.py)) runs 4 `dbt build`s at once in the pod, for several
-rounds, in two layouts. In the first, all four share `/app/dbt`'s `target/` and `logs/`. In the second, each gets its
-own `DBT_TARGET_PATH` and `DBT_LOG_PATH`. Each process writes its own DuckDB file, because DuckDB allows only one
-writer per file. On CI, 5 rounds:
-
-| layout | failed | full parses after round 1 | median time |
-|---|---:|---:|---:|
-| shared `target/` and `logs/` | 0 of 20 | 12 of 16 | 5.8 s |
-| a workspace each | 0 of 20 | 0 of 16 | 4.3 s |
-
-No run failed and nothing was visibly corrupted in these rounds. The shared layout keeps throwing away the
-partial-parse cache, though. Each process has a different `DUCKDB_PATH`, so a different profile hash, and the last
-writer of `target/partial_parse.msgpack` wins, the same effect as different `ProjectConfig.env_vars`. With a
-workspace each, every process keeps its own cache. A handful of rounds can't rule out the corruption the PR's docs
-warn about, so the docs' advice stands: independent target and log paths for anything that runs concurrently.
-
-Don't benchmark on a laptop with the lid closed: macOS sleeps on battery even under `caffeinate`, and tasks
-come out at 30 s or 1,000 s. CI is the reliable place to run it.
+CI ([`.github/workflows/e2e.yml`](.github/workflows/e2e.yml)) runs all of the above on a fresh kind cluster. It
+takes ~45 min, so it runs only when started by hand (Actions tab, or `gh workflow run e2e.yml`); `bench_n` and
+`burst_pods` set the size. The benchmark tables appear in the run's job summary and `bench/results/` is uploaded as
+an artifact.
 
 ## Layout
 
@@ -301,6 +265,7 @@ tests/test_aks_pod_exec.py       runs it against kind with only the Azure SDK ca
 image/                           dbt + DuckDB image, dbt project pre-parsed into it
 dbt/                             seeds → staging views → customer_revenue mart + tests
 k8s/                             namespace, RBAC, StatefulSet + PVC
+docs/                            cancellation, hangs, parallel runs; chart images
 justfile                         every command above
 ```
 
@@ -315,3 +280,7 @@ justfile                         every command above
 There's no emulator for the cloud control planes. Azurite only emulates Azure Storage (Blob/Queue/Table),
 not AKS. LocalStack can emulate EKS on its paid tier. That's why the Kubernetes side here is a real kind
 cluster and only the cloud auth calls are mocked.
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE).
