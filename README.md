@@ -1,6 +1,6 @@
 # airflow-pod-exec-duckdb-demo
 
-[![e2e on kind](https://github.com/aoelvp94/airflow-pod-exec-duckdb-demo/actions/workflows/e2e.yml/badge.svg)](https://github.com/aoelvp94/airflow-pod-exec-duckdb-demo/actions/workflows/e2e.yml)
+[![e2e on kind](https://img.shields.io/badge/e2e%20on%20kind-manual-lightgrey)](https://github.com/aoelvp94/airflow-pod-exec-duckdb-demo/actions/workflows/e2e.yml)
 
 Run dbt and ad-hoc SQL inside **one long-lived DuckDB pod** from Airflow, using
 `KubernetesPodExecOperator` (cncf.kubernetes provider ≥ 10.22) instead of starting a new pod per task.
